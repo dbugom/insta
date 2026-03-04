@@ -24,50 +24,96 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-TELEGRAM_MAX_SIZE = 50 * 1024 * 1024  # 50 MB
+# Broad URL pattern — let yt-dlp decide if it's supported
+URL_PATTERN = re.compile(
+    r"https?://(?:www\.)?"
+    r"(?:youtube\.com/watch\S+|youtu\.be/\S+"
+    r"|youtube\.com/shorts/\S+"
+    r"|instagram\.com/(?:reel|p|tv)/\S+"
+    r"|twitter\.com/\w+/status/\d+"
+    r"|x\.com/\w+/status/\d+"
+    r"|tiktok\.com/\S+"
+    r"|vm\.tiktok\.com/\S+"
+    r"|facebook\.com/\S+/videos/\S+"
+    r"|fb\.watch/\S+"
+    r"|reddit\.com/r/\S+/comments/\S+"
+    r"|v\.redd\.it/\S+"
+    r"|vimeo\.com/\d+"
+    r"|dailymotion\.com/video/\S+"
+    r"|soundcloud\.com/\S+"
+    r"|twitch\.tv/\S+/clip/\S+"
+    r"|clips\.twitch\.tv/\S+"
+    r"|pinterest\.\w+/pin/\S+"
+    r"|linkedin\.com/posts/\S+"
+    r"|snapchat\.com/\S+)"
+)
 
-URL_PATTERNS = [
-    re.compile(r"https?://(?:www\.)?youtube\.com/watch\?v=[\w-]+"),
-    re.compile(r"https?://youtu\.be/[\w-]+"),
-    re.compile(r"https?://(?:www\.)?youtube\.com/shorts/[\w-]+"),
-    re.compile(r"https?://(?:www\.)?instagram\.com/reel/[\w-]+"),
-    re.compile(r"https?://(?:www\.)?instagram\.com/p/[\w-]+"),
-    re.compile(r"https?://(?:www\.)?twitter\.com/\w+/status/\d+"),
-    re.compile(r"https?://(?:www\.)?x\.com/\w+/status/\d+"),
-]
-
-# Store pending URLs per chat (callback_data has a 64-byte limit)
+# Store pending data per chat
 pending_urls: dict[int, str] = {}
 
 
 def extract_url(text: str) -> str | None:
-    for pattern in URL_PATTERNS:
-        match = pattern.search(text)
-        if match:
-            return match.group(0)
+    match = URL_PATTERN.search(text)
+    if match:
+        return match.group(0)
     return None
+
+
+PLATFORM_NAMES = {
+    "youtube.com": "YouTube", "youtu.be": "YouTube",
+    "instagram.com": "Instagram",
+    "twitter.com": "Twitter/X", "x.com": "Twitter/X",
+    "tiktok.com": "TikTok", "vm.tiktok.com": "TikTok",
+    "facebook.com": "Facebook", "fb.watch": "Facebook",
+    "reddit.com": "Reddit", "v.redd.it": "Reddit",
+    "vimeo.com": "Vimeo",
+    "dailymotion.com": "Dailymotion",
+    "soundcloud.com": "SoundCloud",
+    "twitch.tv": "Twitch", "clips.twitch.tv": "Twitch",
+    "pinterest": "Pinterest",
+    "linkedin.com": "LinkedIn",
+    "snapchat.com": "Snapchat",
+}
+
+
+def detect_platform(url: str) -> str:
+    for domain, name in PLATFORM_NAMES.items():
+        if domain in url:
+            return name
+    return "Unknown"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Hey! Send me a link from YouTube, Instagram, or Twitter/X "
-        "and I'll let you choose to download it as video or audio.\n\n"
-        "Supported links:\n"
-        "- YouTube (videos & shorts)\n"
-        "- Instagram (reels & posts)\n"
-        "- Twitter / X (videos)"
+        "Hey! Send me a video link and I'll download it for you.\n\n"
+        "Supported platforms:\n"
+        "- YouTube (videos, shorts)\n"
+        "- Instagram (reels, posts, TV)\n"
+        "- Twitter / X\n"
+        "- TikTok\n"
+        "- Facebook\n"
+        "- Reddit\n"
+        "- Vimeo\n"
+        "- Dailymotion\n"
+        "- SoundCloud\n"
+        "- Twitch clips\n"
+        "- Pinterest, LinkedIn, Snapchat\n\n"
+        "Just paste a link!"
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Paste a link and pick Video (MP4) or Audio (MP3).\n\n"
-        "Examples:\n"
-        "  youtube.com/watch?v=...\n"
-        "  youtu.be/...\n"
-        "  instagram.com/reel/...\n"
-        "  x.com/.../status/...\n\n"
-        "Files must be under 50 MB (Telegram limit)."
+        "Paste a link → pick format → pick quality → done!\n\n"
+        "Format options:\n"
+        "  Video (MP4) — with quality selection\n"
+        "  Audio (MP3)\n\n"
+        "Quality options (video):\n"
+        "  Best — highest available\n"
+        "  1080p / 720p / 480p / 360p\n\n"
+        "Supports: YouTube, Instagram, Twitter/X, TikTok, "
+        "Facebook, Reddit, Vimeo, Dailymotion, SoundCloud, "
+        "Twitch, Pinterest, LinkedIn, Snapchat"
     )
 
 
@@ -80,14 +126,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     chat_id = update.effective_chat.id
     pending_urls[chat_id] = url
+    platform = detect_platform(url)
 
     keyboard = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("Video (MP4)", callback_data="mp4"),
+            InlineKeyboardButton("Video (MP4)", callback_data="video"),
             InlineKeyboardButton("Audio (MP3)", callback_data="mp3"),
         ]
     ])
-    await update.message.reply_text("Choose format:", reply_markup=keyboard)
+    await update.message.reply_text(
+        f"Detected: {platform}\nChoose format:",
+        reply_markup=keyboard,
+    )
 
 
 async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -95,20 +145,46 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await query.answer()
 
     chat_id = update.effective_chat.id
-    fmt = query.data  # "mp4" or "mp3"
-    url = pending_urls.pop(chat_id, None)
+    data = query.data
 
+    # Step 1: format choice → show quality buttons for video
+    if data == "video":
+        keyboard = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("Best", callback_data="q_best"),
+                InlineKeyboardButton("1080p", callback_data="q_1080"),
+            ],
+            [
+                InlineKeyboardButton("720p", callback_data="q_720"),
+                InlineKeyboardButton("480p", callback_data="q_480"),
+            ],
+            [
+                InlineKeyboardButton("360p", callback_data="q_360"),
+            ],
+        ])
+        await query.edit_message_text("Choose quality:", reply_markup=keyboard)
+        return
+
+    # Step 2: quality choice or mp3
+    if data == "mp3":
+        fmt = "mp3"
+        quality = None
+    elif data.startswith("q_"):
+        fmt = "mp4"
+        quality = data[2:]  # "best", "1080", "720", "480", "360"
+    else:
+        return
+
+    url = pending_urls.pop(chat_id, None)
     if not url:
         await query.edit_message_text("Link expired. Please send the link again.")
         return
 
-    status_msg = await query.edit_message_text("Downloading...")
+    quality_label = f" ({quality}p)" if quality and quality != "best" else ""
+    status_msg = await query.edit_message_text(f"Downloading{quality_label}...")
 
     try:
-        file_path, info = await download(url, fmt)
-    except FileTooLargeError as e:
-        await status_msg.edit_text(str(e))
-        return
+        file_path, info = await download(url, fmt, quality)
     except Exception as e:
         logger.error("Download failed for %s: %s", url, e)
         await status_msg.edit_text(f"Download failed: {e}")
@@ -144,10 +220,6 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             os.remove(file_path)
 
 
-class FileTooLargeError(Exception):
-    pass
-
-
 def remux_for_telegram(input_path: str, tmp_dir: str) -> str:
     """Re-encode video to H.264/AAC mp4 with faststart for Telegram mobile."""
     output_path = os.path.join(tmp_dir, "telegram_ready.mp4")
@@ -162,7 +234,7 @@ def remux_for_telegram(input_path: str, tmp_dir: str) -> str:
         "-pix_fmt", "yuv420p",
         output_path,
     ]
-    logger.info("Re-encoding for Telegram mobile: %s", " ".join(cmd))
+    logger.info("Re-encoding for Telegram mobile")
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if result.returncode != 0:
         logger.warning("FFmpeg re-encode failed, using original: %s", result.stderr[-500:])
@@ -171,7 +243,26 @@ def remux_for_telegram(input_path: str, tmp_dir: str) -> str:
     return output_path
 
 
-async def download(url: str, fmt: str) -> tuple[str, dict]:
+def build_format_string(quality: str | None) -> str:
+    """Build yt-dlp format string for the requested quality."""
+    if not quality or quality == "best":
+        return (
+            "bv[vcodec^=avc1]+ba[acodec^=mp4a]/"
+            "bv*[ext=mp4]+ba[ext=m4a]/"
+            "bv*+ba/b"
+        )
+
+    # height-based quality selection, falling back to best available
+    h = quality  # "1080", "720", "480", "360"
+    return (
+        f"bv[height<={h}][vcodec^=avc1]+ba[acodec^=mp4a]/"
+        f"bv[height<={h}]+ba/"
+        f"bv*[height<={h}]+ba/"
+        f"bv*+ba/b"
+    )
+
+
+async def download(url: str, fmt: str, quality: str | None = None) -> tuple[str, dict]:
     tmp_dir = tempfile.mkdtemp()
     output_template = os.path.join(tmp_dir, "%(id)s.%(ext)s")
 
@@ -190,12 +281,7 @@ async def download(url: str, fmt: str) -> tuple[str, dict]:
         }
     else:
         ydl_opts = {
-            "format": (
-                "bv[vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a][ext=m4a]/"
-                "bv[vcodec^=avc1]+ba[acodec^=mp4a]/"
-                "bv*[ext=mp4]+ba[ext=m4a]/"
-                "bv*+ba/b"
-            ),
+            "format": build_format_string(quality),
             "merge_output_format": "mp4",
             "outtmpl": output_template,
             "quiet": True,
@@ -226,17 +312,8 @@ async def download(url: str, fmt: str) -> tuple[str, dict]:
             if fmt != "mp3":
                 filename = remux_for_telegram(filename, tmp_dir)
 
-            size = os.path.getsize(filename)
-            if size > TELEGRAM_MAX_SIZE:
-                os.remove(filename)
-                raise FileTooLargeError(
-                    f"File is {size / 1024 / 1024:.1f} MB, exceeds 50 MB limit. Try a shorter one."
-                )
-
             return filename, info
 
-    except FileTooLargeError:
-        raise
     except Exception as e:
         for f in os.listdir(tmp_dir):
             os.remove(os.path.join(tmp_dir, f))
