@@ -3,6 +3,7 @@ import re
 import subprocess
 import tempfile
 import logging
+from datetime import datetime
 
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -50,6 +51,20 @@ URL_PATTERN = re.compile(
 
 # Store pending data per chat
 pending_urls: dict[int, str] = {}
+
+USAGE_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage.txt")
+
+
+def log_usage(user, url: str, fmt: str, quality: str | None) -> None:
+    """Append a usage record to usage.txt."""
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    user_id = user.id
+    username = user.username or "none"
+    name = (user.first_name or "") + (" " + user.last_name if user.last_name else "")
+    quality_str = quality or "best" if fmt == "mp4" else "n/a"
+    line = f"{timestamp} | ID:{user_id} | @{username} | {name} | {fmt} | {quality_str} | {url}\n"
+    with open(USAGE_LOG, "a") as f:
+        f.write(line)
 
 
 def extract_url(text: str) -> str | None:
@@ -160,6 +175,7 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             ],
             [
                 InlineKeyboardButton("360p", callback_data="q_360"),
+                InlineKeyboardButton("128p", callback_data="q_128"),
             ],
         ])
         await query.edit_message_text("Choose quality:", reply_markup=keyboard)
@@ -179,6 +195,8 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not url:
         await query.edit_message_text("Link expired. Please send the link again.")
         return
+
+    log_usage(query.from_user, url, fmt, quality)
 
     quality_label = f" ({quality}p)" if quality and quality != "best" else ""
     status_msg = await query.edit_message_text(f"Downloading{quality_label}...")
