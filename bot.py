@@ -98,6 +98,10 @@ def detect_platform(url: str) -> str:
     return "Unknown"
 
 
+def is_tiktok(url: str) -> bool:
+    return "tiktok.com" in url
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Hey! Send me a video link and I'll download it for you.\n\n"
@@ -122,10 +126,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "Paste a link → pick format → pick quality → done!\n\n"
         "Format options:\n"
         "  Video (MP4) — with quality selection\n"
-        "  Audio (MP3)\n\n"
+        "  Audio (MP3)\n"
+        "  No Watermark — TikTok only\n\n"
         "Quality options (video):\n"
-        "  Best — highest available\n"
-        "  1080p / 720p / 480p / 360p\n\n"
+        "  Best / 1080p / 720p / 480p / 360p / 128p\n\n"
         "Supports: YouTube, Instagram, Twitter/X, TikTok, "
         "Facebook, Reddit, Vimeo, Dailymotion, SoundCloud, "
         "Twitch, Pinterest, LinkedIn, Snapchat"
@@ -143,12 +147,18 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     pending_urls[chat_id] = url
     platform = detect_platform(url)
 
-    keyboard = InlineKeyboardMarkup([
+    buttons = [
         [
             InlineKeyboardButton("Video (MP4)", callback_data="video"),
             InlineKeyboardButton("Audio (MP3)", callback_data="mp3"),
         ]
-    ])
+    ]
+    if is_tiktok(url):
+        buttons.append([
+            InlineKeyboardButton("Video - No Watermark", callback_data="tiktok_nw"),
+        ])
+
+    keyboard = InlineKeyboardMarkup(buttons)
     await update.message.reply_text(
         f"Detected: {platform}\nChoose format:",
         reply_markup=keyboard,
@@ -179,6 +189,42 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             ],
         ])
         await query.edit_message_text("Choose quality:", reply_markup=keyboard)
+        return
+
+    # TikTok no watermark
+    if data == "tiktok_nw":
+        url = pending_urls.pop(chat_id, None)
+        if not url:
+            await query.edit_message_text("Link expired. Please send the link again.")
+            return
+        log_usage(query.from_user, url, "mp4", "no-watermark")
+        status_msg = await query.edit_message_text("Downloading (no watermark)...")
+        try:
+            file_path, info = await download_tiktok_no_watermark(url)
+        except Exception as e:
+            logger.error("TikTok no-watermark download failed for %s: %s", url, e)
+            await status_msg.edit_text(f"Download failed: {e}")
+            return
+        try:
+            await status_msg.edit_text("Uploading...")
+            with open(file_path, "rb") as f:
+                await query.message.reply_video(
+                    video=f,
+                    filename=os.path.basename(file_path),
+                    width=info.get("width") or None,
+                    height=info.get("height") or None,
+                    duration=info.get("duration") and int(info["duration"]),
+                    read_timeout=120,
+                    write_timeout=120,
+                    supports_streaming=True,
+                )
+            await status_msg.delete()
+        except Exception as e:
+            logger.error("Send failed: %s", e)
+            await status_msg.edit_text(f"Failed to send: {e}")
+        finally:
+            if os.path.exists(file_path):
+                os.remove(file_path)
         return
 
     # Step 2: quality choice or mp3
@@ -259,6 +305,55 @@ def remux_for_telegram(input_path: str, tmp_dir: str) -> str:
         return input_path
     os.remove(input_path)
     return output_path
+
+
+async def download_tiktok_no_watermark(url: str) -> tuple[str, dict]:
+    """Download TikTok video preferring non-watermarked source."""
+    tmp_dir = tempfile.mkdtemp()
+    output_template = os.path.join(tmp_dir, "%(id)s.%(ext)s")
+
+    # yt-dlp TikTok extractor provides multiple formats:
+    #   - "download_addr" variants have watermark
+    #   - "play_addr" / "h264_540p" etc. are clean (no watermark)
+    # format_sort prioritizes by source, preferring non-watermarked
+    ydl_opts = {
+        "format": (
+            "bv*[format_id!*=download]+ba/"
+            "bv*+ba/b"
+        ),
+        "format_sort": ["res", "vcodec:h264"],
+        "merge_output_format": "mp4",
+        "outtmpl": output_template,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            filename = ydl.prepare_filename(info)
+
+            if not os.path.exists(filename):
+                base, _ = os.path.splitext(filename)
+                filename = base + ".mp4"
+
+            if not os.path.exists(filename):
+                files = os.listdir(tmp_dir)
+                if not files:
+                    raise RuntimeError("No file was downloaded")
+                filename = os.path.join(tmp_dir, files[0])
+
+            logger.info("TikTok no-watermark: %s (%d bytes)", filename, os.path.getsize(filename))
+            filename = remux_for_telegram(filename, tmp_dir)
+
+            return filename, info
+
+    except Exception as e:
+        for f in os.listdir(tmp_dir):
+            os.remove(os.path.join(tmp_dir, f))
+        os.rmdir(tmp_dir)
+        raise RuntimeError(f"Download error: {e}") from e
 
 
 def build_format_string(quality: str | None) -> str:
