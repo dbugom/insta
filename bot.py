@@ -222,6 +222,7 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             ],
             [
                 InlineKeyboardButton("360p", callback_data="q_360"),
+                InlineKeyboardButton("128p", callback_data="q_128"),
             ],
         ])
         await query.edit_message_text("Choose quality:", reply_markup=keyboard)
@@ -286,9 +287,32 @@ async def handle_choice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             os.remove(file_path)
 
 
-def remux_for_telegram(input_path: str, tmp_dir: str) -> str:
-    """Fast stream copy with faststart — no re-encoding, preserves original quality/size."""
+def remux_for_telegram(input_path: str, tmp_dir: str, target_height: int | None = None) -> str:
+    """Fast stream copy with faststart — no re-encoding, preserves original quality/size.
+    If target_height is set (e.g. 128), scales down and compresses aggressively."""
     output_path = os.path.join(tmp_dir, "telegram_ready.mp4")
+
+    # 128p: always re-encode + scale down for tiny file size
+    if target_height:
+        scale_cmd = [
+            "ffmpeg", "-y", "-i", input_path,
+            "-vf", f"scale=-2:{target_height}",
+            "-c:v", "libx264", "-preset", "slow", "-crf", "40",
+            "-maxrate", "80k", "-bufsize", "80k",
+            "-c:a", "aac", "-b:a", "32k", "-ar", "22050", "-ac", "1",
+            "-movflags", "+faststart", "-pix_fmt", "yuv420p",
+            output_path,
+        ]
+        logger.info("Scaling down to %dp", target_height)
+        result = subprocess.run(scale_cmd, capture_output=True, text=True, timeout=600)
+        if result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            os.remove(input_path)
+            return output_path
+        logger.warning("Scale failed, using original: %s", result.stderr[-500:])
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        return input_path
+
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
         "-c", "copy",
@@ -326,6 +350,13 @@ def build_format_string(quality: str | None) -> str:
             "bv[vcodec^=avc1]+ba[acodec^=mp4a]/"
             "bv*[ext=mp4]+ba[ext=m4a]/"
             "bv*+ba/b"
+        )
+
+    # 128p: grab the smallest/worst stream — ffmpeg will scale it down
+    if quality == "128":
+        return (
+            "wv[vcodec^=avc1]+wa[acodec^=mp4a]/"
+            "wv+wa/w"
         )
 
     # height-based quality selection, falling back to best available
@@ -386,7 +417,8 @@ async def download(url: str, fmt: str, quality: str | None = None) -> tuple[str,
 
             # Re-encode to H.264+AAC with faststart for Telegram mobile
             if fmt != "mp3":
-                filename = remux_for_telegram(filename, tmp_dir)
+                target_h = 128 if quality == "128" else None
+                filename = remux_for_telegram(filename, tmp_dir, target_height=target_h)
 
             return filename, info
 
